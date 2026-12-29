@@ -4,7 +4,7 @@ use chrono::{Datelike, Duration, Local, Months, NaiveDate, NaiveDateTime, NaiveT
 use chrono_tz::Tz;
 use eframe::egui::{self, FontFamily};
 use serde::{Deserialize, Serialize};
-use std::{fs, io::ErrorKind, path::PathBuf, sync::Arc};
+use std::{fs, io::ErrorKind, path::PathBuf};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -455,7 +455,7 @@ fn install_gurmukhi_font(ctx: &egui::Context) {
             let mut fonts = egui::FontDefinitions::default();
             fonts
                 .font_data
-                .insert("gurmukhi".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+                .insert("gurmukhi".to_owned(), egui::FontData::from_owned(bytes));
             for family in [FontFamily::Proportional, FontFamily::Monospace] {
                 if let Some(list) = fonts.families.get_mut(&family) {
                     list.push("gurmukhi".to_owned());
