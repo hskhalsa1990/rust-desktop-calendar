@@ -900,7 +900,7 @@ impl App {
                 let end = start + Duration::days(6);
                 format!("{} – {}", start.format("%d %b"), end.format("%d %b %Y"))
             }
-            View::Month => self.month.format("%B %Y").to_string(),
+            View::Month => format!("{} {}", month_name(self.month.month(), self.settings.punjabi), self.month.year()),
             View::Year => self.month.format("%Y").to_string(),
         }
     }
@@ -952,11 +952,15 @@ impl App {
     }
 
     fn week_grid(&mut self, ui: &mut egui::Ui, today: NaiveDate) {
+        let pa = self.settings.punjabi;
         let start = week_start(self.selected);
         let days: Vec<NaiveDate> = (0..7).map(|i| start + Duration::days(i)).collect();
-        // Gather everything first so the columns closure only needs `self` for clicks.
+        // Gather everything first so the columns closure only needs `self` for reads.
         let columns: Vec<Vec<(usize, Event)>> = days.iter().map(|&d| self.on_day(d)).collect();
+        let selected = self.selected;
         let mut clicked: Option<NaiveDate> = None;
+        let mut new_here: Option<NaiveDate> = None;
+        let mut moves: Vec<(usize, NaiveDate)> = Vec::new();
         ui.columns(7, |cols| {
             for (i, col) in cols.iter_mut().enumerate() {
                 let day = days[i];
@@ -964,22 +968,44 @@ impl App {
                 if day == today {
                     label = label.strong().color(egui::Color32::ORANGE);
                 }
-                if col.selectable_label(day == self.selected, label).clicked() {
-                    clicked = Some(day);
-                }
-                for (_, e) in &columns[i] {
-                    let text = if e.location.is_empty() {
-                        format!("{} {}", local_time(e), e.title)
-                    } else {
-                        format!("{} {} ({})", local_time(e), e.title, e.location)
-                    };
-                    col.colored_label(e.category.color(), text);
+                let (_, dropped) = col.dnd_drop_zone::<usize, ()>(egui::Frame::none(), |ui2| {
+                    ui2.horizontal(|ui2| {
+                        if ui2.selectable_label(day == selected, label).clicked() {
+                            clicked = Some(day);
+                        }
+                        if ui2.small_button("+").clicked() {
+                            new_here = Some(day);
+                        }
+                    });
+                    for (idx, e) in &columns[i] {
+                        ui2.dnd_drag_source(egui::Id::new(("week", *idx)), *idx, |ui2| {
+                            ui2.colored_label(e.category.color(), format!("{} {}", local_time(e), e.title));
+                        });
+                    }
+                });
+                if let Some(idx) = dropped {
+                    moves.push((*idx, day));
                 }
             }
         });
         if let Some(day) = clicked {
             self.selected = day;
             self.clear_form();
+        }
+        if let Some(day) = new_here {
+            self.selected = day;
+            self.clear_form();
+            self.time = "09:00".into();
+            self.message = tr(pa, "Fill in the form on the right and press Add.", "ਸੱਜੇ ਪਾਸੇ ਭਰ ਕੇ ਇਵੈਂਟ ਜੋੜੋ ਦਬਾਓ।").into();
+        }
+        for (idx, day) in moves {
+            let repeating = self.events.get(idx).map(|e| e.repeat != Repeat::Never).unwrap_or(false);
+            if repeating {
+                self.message = tr(pa, "Repeating events: change the date in the form.", "ਦੁਹਰਾਉਣ ਵਾਲੇ ਇਵੈਂਟ: ਤਾਰੀਖ ਫਾਰਮ ਵਿੱਚ ਬਦਲੋ।").into();
+            } else if let Some(ev) = self.events.get_mut(idx) {
+                ev.date = day;
+                self.save();
+            }
         }
     }
 
@@ -1043,7 +1069,7 @@ impl App {
                     .filter(|d| self.events.iter().any(|e| e.occurs_on(*d)))
                     .count();
                 let days_label = tr(self.settings.punjabi, "days with events", "ਦਿਨ ਇਵੈਂਟ ਨਾਲ");
-                let text = format!("{}\n{} {}", first.format("%B"), count, days_label);
+                let text = format!("{}\n{} {}", month_name(m, self.settings.punjabi), count, days_label);
                 if ui.add_sized([170.0, 60.0], egui::Button::new(text)).clicked() {
                     self.month = first;
                     self.selected = first;
@@ -1131,7 +1157,7 @@ impl eframe::App for App {
 
         egui::SidePanel::right("events").exact_width(320.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("side").show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr(pa, "Search events", "ਇਵੈਂਟ ਖੋਜੋ")));
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr(pa, "Search: word, cat:Work, loc:Amritsar, date:2026-03", "ਖੋਜ: ਸ਼ਬਦ, cat:Work, loc:ਅੰਮ੍ਰਿਤਸਰ, date:2026-03")));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(tr(
                     pa,
@@ -1147,7 +1173,7 @@ impl eframe::App for App {
                 let found: Vec<Event> = self
                     .events
                     .iter()
-                    .filter(|e| e.title.to_lowercase().contains(&query))
+                    .filter(|e| matches_search(e, &query))
                     .cloned()
                     .collect();
                 egui::ScrollArea::vertical().id_salt("found").max_height(90.0).show(ui, |ui| {
@@ -1265,6 +1291,34 @@ impl eframe::App for App {
 }
 
 /// Weekday headers, Monday first.
+/// Month names, in Punjabi or English.
+fn month_name(month: u32, pa: bool) -> &'static str {
+    let idx = (month as usize).saturating_sub(1).min(11);
+    if pa {
+        ["ਜਨਵਰੀ", "ਫ਼ਰਵਰੀ", "ਮਾਰਚ", "ਅਪ੍ਰੈਲ", "ਮਈ", "ਜੂਨ", "ਜੁਲਾਈ", "ਅਗਸਤ", "ਸਤੰਬਰ", "ਅਕਤੂਬਰ", "ਨਵੰਬਰ", "ਦਸੰਬਰ"][idx]
+    } else {
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"][idx]
+    }
+}
+
+/// Search words: plain words match title, location or invitees; `cat:`, `loc:` and `date:` narrow it.
+/// Every word must match. `query` is already lowercase.
+fn matches_search(e: &Event, query: &str) -> bool {
+    query.split_whitespace().all(|word| {
+        if let Some(c) = word.strip_prefix("cat:") {
+            e.category.name(false).to_lowercase().contains(c) || e.category.name(true).contains(c)
+        } else if let Some(l) = word.strip_prefix("loc:") {
+            e.location.to_lowercase().contains(l)
+        } else if let Some(d) = word.strip_prefix("date:") {
+            e.date.to_string().contains(d)
+        } else {
+            e.title.to_lowercase().contains(word)
+                || e.location.to_lowercase().contains(word)
+                || e.attendees.to_lowercase().contains(word)
+        }
+    })
+}
+
 fn weekday_names(pa: bool) -> [&'static str; 7] {
     if pa {
         ["ਸੋਮ", "ਮੰਗਲ", "ਬੁਧ", "ਵੀਰ", "ਸ਼ੁਕਰ", "ਸ਼ਨਿ", "ਐਤ"]
