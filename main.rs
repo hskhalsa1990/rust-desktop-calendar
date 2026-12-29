@@ -32,8 +32,12 @@ enum Category {
 
 impl Category {
     const ALL: [Category; 5] = [Self::General, Self::Work, Self::Home, Self::Birthday, Self::Gurpurab];
-    fn name(self) -> &'static str {
-        ["General", "Work", "Home", "Birthday", "Gurpurab"][self as usize]
+    fn name(self, pa: bool) -> &'static str {
+        tr(
+            pa,
+            ["General", "Work", "Home", "Birthday", "Gurpurab"][self as usize],
+            ["ਆਮ", "ਕੰਮ", "ਘਰ", "ਜਨਮਦਿਨ", "ਗੁਰਪੁਰਬ"][self as usize],
+        )
     }
     fn color(self) -> egui::Color32 {
         let (r, g, b) = [(128, 128, 128), (59, 130, 246), (34, 197, 94), (236, 72, 153), (245, 158, 11)][self as usize];
@@ -347,6 +351,14 @@ fn make_tray(hwnd: isize) -> Result<TrayIcon, Box<dyn std::error::Error>> {
         .build()?)
 }
 
+/// Shows a Windows notification for a reminder.
+fn notify(e: &Event, day: NaiveDate) {
+    let _ = notify_rust::Notification::new()
+        .summary(TITLE)
+        .body(&format!("{} {} {}", day.format("%d-%m"), local_time(e), e.title))
+        .show();
+}
+
 /// Brings the window back when a new reminder is due, even while hidden.
 fn watch_reminders(hwnd: isize, ctx: egui::Context) {
     std::thread::spawn(move || {
@@ -362,6 +374,7 @@ fn watch_reminders(hwnd: isize, ctx: egui::Context) {
                 if let Some(day) = e.due(now) {
                     let item = (day, e);
                     if !seen.contains(&item) {
+                        notify(&item.1, item.0);
                         seen.push(item);
                         show_window(hwnd);
                         ctx.request_repaint();
@@ -503,6 +516,8 @@ struct App {
     location: String,
     attendees: String,
     quick: String,
+    /// Reminders put off until a given time.
+    snoozed: Vec<((NaiveDate, Event), NaiveDateTime)>,
     editing: Option<usize>,
     dark: bool,
     can_save: bool,
@@ -537,6 +552,7 @@ impl App {
             location: String::new(),
             attendees: String::new(),
             quick: String::new(),
+            snoozed: Vec::new(),
             editing: None,
             dark: true,
             can_save: true,
@@ -700,12 +716,14 @@ impl App {
     }
 
     fn reminders(&mut self, ctx: &egui::Context) {
+        let pa = self.settings.punjabi;
         let now = Local::now().naive_local();
+        self.snoozed.retain(|(_, until)| *until > now);
         let due: Vec<(NaiveDate, Event)> = self
             .events
             .iter()
             .filter_map(|e| e.due(now).map(|d| (d, e.clone())))
-            .filter(|item| !self.dismissed.contains(item))
+            .filter(|item| !self.dismissed.contains(item) && !self.snoozed.iter().any(|(s, _)| s == item))
             .collect();
         if due.len() > self.alerted {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
@@ -714,12 +732,15 @@ impl App {
         }
         self.alerted = due.len();
         if !due.is_empty() {
-            egui::Window::new("Reminder").collapsible(false).show(ctx, |ui| {
+            egui::Window::new(tr(pa, "Reminder", "ਯਾਦ-ਦਹਾਨੀ")).collapsible(false).show(ctx, |ui| {
                 for item in due {
                     ui.horizontal(|ui| {
                         ui.label(format!("{} {} {}", item.0.format("%d-%m"), item.1.time, item.1.title));
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button(tr(pa, "Dismiss", "ਬੰਦ ਕਰੋ")).clicked() {
                             self.dismissed.push(item.clone());
+                        }
+                        if ui.button(tr(pa, "Snooze 10 min", "10 ਮਿੰਟ ਬਾਦ")).clicked() {
+                            self.snoozed.push((item.clone(), now + Duration::minutes(10)));
                         }
                     });
                 }
@@ -730,19 +751,20 @@ impl App {
 
     fn confirm_delete(&mut self, ctx: &egui::Context) {
         let Some(i) = self.pending_delete else { return };
-        egui::Window::new("Delete event?").collapsible(false).show(ctx, |ui| {
+        let pa = self.settings.punjabi;
+        egui::Window::new(tr(pa, "Delete event?", "ਇਵੈਂਟ ਮਿਟਾਉਣਾ ਹੈ?")).collapsible(false).show(ctx, |ui| {
             ui.label(self.events[i].title.as_str());
             if self.events[i].repeat != Repeat::Never {
-                ui.label("This deletes the whole repeating series.");
+                ui.label(tr(pa, "This deletes the whole repeating series.", "ਇਹ ਪੂਰੀ ਲੜੀ ਮਿਟਾ ਦੇਵੇਗਾ।"));
             }
             ui.horizontal(|ui| {
-                if ui.button("Delete").clicked() {
+                if ui.button(tr(pa, "Delete", "ਮਿਟਾਓ")).clicked() {
                     self.events.remove(i);
                     self.pending_delete = None;
                     self.clear_form();
                     self.save();
                 }
-                if ui.button("Cancel").clicked() {
+                if ui.button(tr(pa, "Cancel", "ਰੱਦ ਕਰੋ")).clicked() {
                     self.pending_delete = None;
                 }
             });
@@ -899,7 +921,7 @@ impl App {
     fn month_grid(&mut self, ui: &mut egui::Ui, today: NaiveDate) {
         let width = ((ui.available_width() - 48.0) / 7.0).max(40.0);
         egui::Grid::new("month").spacing([8.0, 8.0]).show(ui, |ui| {
-            for day in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+            for day in weekday_names(self.settings.punjabi) {
                 ui.label(day);
             }
             ui.end_row();
@@ -962,11 +984,14 @@ impl App {
     }
 
     fn day_list(&mut self, ui: &mut egui::Ui) {
+        let pa = self.settings.punjabi;
         let items = self.on_day(self.selected);
+        // Dropping an event on an hour moves it there and keeps its minutes.
+        let mut moved: Option<(usize, u32)> = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             let untimed: Vec<&(usize, Event)> = items.iter().filter(|(_, e)| local_time(e).is_empty()).collect();
             if !untimed.is_empty() {
-                ui.strong("All day");
+                ui.strong(tr(pa, "All day", "ਪੂਰਾ ਦਿਨ"));
                 for (_, e) in untimed {
                     ui.colored_label(e.category.color(), e.title.as_str());
                 }
@@ -978,24 +1003,33 @@ impl App {
                     .iter()
                     .filter(|(_, e)| local_time(e).starts_with(&prefix))
                     .collect();
-                ui.horizontal(|ui| {
-                    ui.label(format!("{hour:02}:00"));
-                    if here.is_empty() && ui.small_button("+").clicked() {
-                        self.time = format!("{hour:02}:00");
-                    }
-                    ui.vertical(|ui| {
-                        for (_, e) in here {
-                            let text = if e.location.is_empty() {
-                                format!("{} {}", local_time(e), e.title)
-                            } else {
-                                format!("{} {} ({})", local_time(e), e.title, e.location)
-                            };
-                            ui.colored_label(e.category.color(), text);
+                let (_, dropped) = ui.dnd_drop_zone::<usize, ()>(egui::Frame::none(), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{hour:02}:00"));
+                        if here.is_empty() && ui.small_button("+").clicked() {
+                            self.time = format!("{hour:02}:00");
                         }
+                        ui.vertical(|ui| {
+                            for (i, e) in here {
+                                ui.dnd_drag_source(egui::Id::new(("event", *i)), *i, |ui| {
+                                    ui.colored_label(e.category.color(), format!("{} {}", local_time(e), e.title));
+                                });
+                            }
+                        });
                     });
                 });
+                if let Some(idx) = dropped {
+                    moved = Some((*idx, hour));
+                }
             }
         });
+        if let Some((i, hour)) = moved {
+            if let Some(ev) = self.events.get_mut(i) {
+                let minute = if ev.time.len() == 5 { ev.time[3..].to_string() } else { "00".to_string() };
+                ev.time = format!("{hour:02}:{minute}");
+                self.save();
+            }
+        }
     }
 
     fn year_grid(&mut self, ui: &mut egui::Ui) {
@@ -1008,7 +1042,8 @@ impl App {
                     .take_while(|d| d.month() == m)
                     .filter(|d| self.events.iter().any(|e| e.occurs_on(*d)))
                     .count();
-                let text = format!("{}\n{} days with events", first.format("%B"), count);
+                let days_label = tr(self.settings.punjabi, "days with events", "ਦਿਨ ਇਵੈਂਟ ਨਾਲ");
+                let text = format!("{}\n{} {}", first.format("%B"), count, days_label);
                 if ui.add_sized([170.0, 60.0], egui::Button::new(text)).clicked() {
                     self.month = first;
                     self.selected = first;
@@ -1071,20 +1106,20 @@ impl eframe::App for App {
                     self.save_settings();
                 }
                 ui.separator();
-                if ui.button("Backup").clicked() {
+                if ui.button(tr(pa, "Backup", "ਬੈਕਅੱਪ")).clicked() {
                     self.export(false);
                 }
-                if ui.button("Restore").clicked() {
+                if ui.button(tr(pa, "Restore", "ਰੀਸਟੋਰ")).clicked() {
                     self.restore();
                 }
-                if ui.button("Export .ics").clicked() {
+                if ui.button(tr(pa, "Export .ics", "Export .ics")).clicked() {
                     self.export(true);
                 }
-                if ui.button("Import .ics").clicked() {
+                if ui.button(tr(pa, "Import .ics", "Import .ics")).clicked() {
                     self.import();
                 }
                 let mut autostart = self.autostart;
-                if ui.checkbox(&mut autostart, "Start with Windows").changed() {
+                if ui.checkbox(&mut autostart, tr(pa, "Start with Windows", "ਵਿੰਡੋਜ਼ ਨਾਲ ਸ਼ੁਰੂ ਕਰੋ")).changed() {
                     self.set_autostart(autostart);
                 }
             });
@@ -1141,7 +1176,7 @@ impl eframe::App for App {
                             text.push_str(&format!(" [{}]", e.timezone));
                         }
                         ui.colored_label(e.category.color(), text);
-                        if ui.small_button("Edit").clicked() {
+                        if ui.small_button(tr(pa, "Edit", "ਸੋਧੋ")).clicked() {
                             self.editing = Some(i);
                             self.time = e.time.clone();
                             self.title = e.title.clone();
@@ -1156,38 +1191,45 @@ impl eframe::App for App {
                         if !e.location.is_empty() && ui.small_button(tr(pa, "Travel", "ਸਫ਼ਰ")).clicked() {
                             self.travel_for(i);
                         }
-                        if ui.small_button("Delete").clicked() {
+                        if ui.small_button(tr(pa, "Delete", "ਮਿਟਾਓ")).clicked() {
                             self.pending_delete = Some(i);
                         }
                     });
                 }
             });
             ui.separator();
-            ui.add(egui::TextEdit::singleline(&mut self.title).hint_text("Event title"));
-            ui.add(egui::TextEdit::singleline(&mut self.time).hint_text("Time HH:MM (optional)"));
-            ui.add(egui::TextEdit::singleline(&mut self.zone).hint_text("Time zone, e.g. Asia/Kolkata (optional)"));
-            ui.add(egui::TextEdit::singleline(&mut self.location).hint_text("Location (optional)"));
-            ui.add(egui::TextEdit::singleline(&mut self.attendees).hint_text("Invitees, comma-separated emails (optional)"));
+            ui.add(egui::TextEdit::singleline(&mut self.title).hint_text(tr(pa, "Event title", "ਇਵੈਂਟ ਦਾ ਨਾਮ")));
+            ui.add(egui::TextEdit::singleline(&mut self.time).hint_text(tr(pa, "Time HH:MM (optional)", "ਸਮਾਂ HH:MM (ਵਿਕਲਪਿਕ)")));
+            ui.add(egui::TextEdit::singleline(&mut self.zone).hint_text(tr(pa, "Time zone, e.g. Asia/Kolkata (optional)", "ਸਮਾ ਖੇਤਰ, ਜਿਵੇਂ Asia/Kolkata (ਵਿਕਲਪਿਕ)")));
+            ui.add(egui::TextEdit::singleline(&mut self.location).hint_text(tr(pa, "Location (optional)", "ਥਾਂ (ਵਿਕਲਪਿਕ)")));
+            ui.add(egui::TextEdit::singleline(&mut self.attendees).hint_text(tr(pa, "Invitees, comma-separated emails (optional)", "ਸੱਦੇ ਗਏ ਲੋਕ, ਈਮੇਲ ਕਾਮੇ ਨਾਲ (ਵਿਕਲਪਿਕ)")));
             ui.horizontal(|ui| {
-                if ui.small_button("Travel time").clicked() {
+                if ui.small_button(tr(pa, "Travel time", "ਸਫ਼ਰ ਦਾ ਸਮਾਂ")).clicked() {
                     self.check_travel();
                 }
             });
             ui.horizontal(|ui| {
-                ui.radio_value(&mut self.repeat, Repeat::Never, "Once");
-                ui.radio_value(&mut self.repeat, Repeat::Weekly, "Weekly");
-                ui.radio_value(&mut self.repeat, Repeat::Monthly, "Monthly");
-                ui.radio_value(&mut self.repeat, Repeat::Yearly, "Yearly");
+                ui.radio_value(&mut self.repeat, Repeat::Never, tr(pa, "Once", "ਇੱਕ ਵਾਰ"));
+                ui.radio_value(&mut self.repeat, Repeat::Weekly, tr(pa, "Weekly", "ਹਫ਼ਤਾਵਾਰੀ"));
+                ui.radio_value(&mut self.repeat, Repeat::Monthly, tr(pa, "Monthly", "ਮਹੀਨਾਵਾਰੀ"));
+                ui.radio_value(&mut self.repeat, Repeat::Yearly, tr(pa, "Yearly", "ਸਾਲਾਨਾ"));
             });
-            ui.checkbox(&mut self.remind, "Remind me");
+            ui.checkbox(&mut self.remind, tr(pa, "Remind me", "ਯਾਦ ਦਿਵਾਓ"));
             ui.horizontal_wrapped(|ui| {
-                for (minutes, text) in [(0, "At time"), (10, "10 min"), (60, "1 hour"), (1440, "1 day"), (4320, "3 days"), (10080, "1 week")] {
+                for (minutes, text) in [
+                    (0, tr(pa, "At time", "ਸਮੇਂ ਤੇ")),
+                    (10, tr(pa, "10 min", "10 ਮਿੰਟ")),
+                    (60, tr(pa, "1 hour", "1 ਘੰਟਾ")),
+                    (1440, tr(pa, "1 day", "1 ਦਿਨ")),
+                    (4320, tr(pa, "3 days", "3 ਦਿਨ")),
+                    (10080, tr(pa, "1 week", "1 ਹਫ਼ਤਾ")),
+                ] {
                     ui.radio_value(&mut self.before, minutes, text);
                 }
             });
             ui.horizontal_wrapped(|ui| {
                 for c in Category::ALL {
-                    ui.radio_value(&mut self.category, c, egui::RichText::new(c.name()).color(c.color()));
+                    ui.radio_value(&mut self.category, c, egui::RichText::new(c.name(pa)).color(c.color()));
                 }
             });
             let label = if self.editing.is_some() {
@@ -1199,14 +1241,14 @@ impl eframe::App for App {
                 self.submit();
             }
             ui.separator();
-            ui.collapsing("Maps settings", |ui| {
+            ui.collapsing(tr(pa, "Maps settings", "ਨਕਸ਼ੇ ਦੀਆਂ ਸੈਟਿੰਗਾਂ"), |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.settings.maps_key)
                         .password(true)
-                        .hint_text("Google Maps API key"),
+                        .hint_text(tr(pa, "Google Maps API key", "Google Maps API key")),
                 );
-                ui.add(egui::TextEdit::singleline(&mut self.settings.home).hint_text("Home address"));
-                if ui.button("Save settings").clicked() {
+                ui.add(egui::TextEdit::singleline(&mut self.settings.home).hint_text(tr(pa, "Home address", "ਘਰ ਦਾ ਪਤਾ")));
+                if ui.button(tr(pa, "Save settings", "ਸੈਟਿੰਗਾਂ ਸੇਵ ਕਰੋ")).clicked() {
                     self.save_settings();
                 }
             });
@@ -1219,6 +1261,15 @@ impl eframe::App for App {
             View::Day => self.day_list(ui),
             View::Year => self.year_grid(ui),
         });
+    }
+}
+
+/// Weekday headers, Monday first.
+fn weekday_names(pa: bool) -> [&'static str; 7] {
+    if pa {
+        ["ਸੋਮ", "ਮੰਗਲ", "ਬੁਧ", "ਵੀਰ", "ਸ਼ੁਕਰ", "ਸ਼ਨਿ", "ਐਤ"]
+    } else {
+        ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     }
 }
 
