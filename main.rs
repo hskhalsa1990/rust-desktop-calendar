@@ -72,6 +72,9 @@ struct Event {
     /// Comma-separated email addresses of people invited to this event.
     #[serde(default)]
     attendees: String,
+    /// Driving minutes from home, filled in by the Travel button.
+    #[serde(default)]
+    travel_min: u32,
 }
 
 impl Event {
@@ -84,7 +87,7 @@ impl Event {
             .find(|&d| {
                 self.remind
                     && self.occurs_on(d)
-                    && now >= d.and_time(time) - Duration::minutes(self.before.into())
+                    && now >= d.and_time(time) - Duration::minutes((self.before + self.travel_min).into())
             })
     }
 
@@ -119,6 +122,9 @@ struct Settings {
     maps_key: String,
     #[serde(default)]
     home: String,
+    /// Show labels in Punjabi instead of English.
+    #[serde(default)]
+    punjabi: bool,
 }
 
 fn backup_dir() -> PathBuf {
@@ -249,6 +255,7 @@ fn from_ics(text: &str) -> (Vec<Event>, usize) {
                     timezone: tzid,
                     location,
                     attendees,
+                    travel_min: 0,
                 });
             }
             _ => {
@@ -422,8 +429,8 @@ fn encode(s: &str) -> String {
         .collect()
 }
 
-/// Driving time from `from` to `to` using the Google Distance Matrix API.
-fn travel_time(key: &str, from: &str, to: &str) -> Result<String, String> {
+/// Driving minutes from `from` to `to` using the Google Distance Matrix API.
+fn travel_minutes(key: &str, from: &str, to: &str) -> Result<u32, String> {
     let url = format!(
         "https://maps.googleapis.com/maps/api/distancematrix/json?origins={}&destinations={}&departure_time=now&key={}",
         encode(from),
@@ -443,7 +450,7 @@ fn travel_time(key: &str, from: &str, to: &str) -> Result<String, String> {
         .as_i64()
         .or_else(|| el["duration"]["value"].as_i64())
         .ok_or_else(|| "Maps: no duration".to_string())?;
-    Ok(format!("{} min drive", (secs + 59) / 60))
+    Ok(((secs + 59) / 60) as u32)
 }
 
 /// Uses Gurmukhi (or other Indic) fonts from Windows so Punjabi text displays.
@@ -495,6 +502,7 @@ struct App {
     zone: String,
     location: String,
     attendees: String,
+    quick: String,
     editing: Option<usize>,
     dark: bool,
     can_save: bool,
@@ -528,6 +536,7 @@ impl App {
             zone: String::new(),
             location: String::new(),
             attendees: String::new(),
+            quick: String::new(),
             editing: None,
             dark: true,
             can_save: true,
@@ -757,6 +766,10 @@ impl App {
             Some(i) if self.events[i].repeat != Repeat::Never => self.events[i].date,
             _ => self.selected,
         };
+        let kept = match self.editing {
+            Some(i) => self.events[i].travel_min,
+            None => 0,
+        };
         let event = Event {
             date,
             time,
@@ -768,6 +781,7 @@ impl App {
             timezone: zone,
             location: self.location.trim().to_string(),
             attendees: self.attendees.trim().to_string(),
+            travel_min: kept,
         };
         match self.editing {
             Some(i) => self.events[i] = event,
@@ -786,10 +800,52 @@ impl App {
             self.message = "Enter a home address in settings and a location for the event.".into();
             return;
         }
-        self.message = match travel_time(&self.settings.maps_key, self.settings.home.trim(), self.location.trim()) {
-            Ok(t) => format!("Travel from home: {t}"),
+        self.message = match travel_minutes(&self.settings.maps_key, self.settings.home.trim(), self.location.trim()) {
+            Ok(m) => format!("Travel from home: {m} min drive"),
             Err(e) => e,
         };
+    }
+
+    fn quick_add(&mut self) {
+        let Some((date, time, title)) = parse_quick(&self.quick, Local::now().date_naive()) else {
+            self.message = "Could not read that. Try: kal shaam 5 vaje Mom nu phone".into();
+            return;
+        };
+        self.events.push(Event {
+            date,
+            time,
+            title,
+            repeat: Repeat::Never,
+            remind: false,
+            before: 0,
+            category: Category::General,
+            timezone: String::new(),
+            location: String::new(),
+            attendees: String::new(),
+            travel_min: 0,
+        });
+        self.selected = date;
+        self.month = date.with_day(1).unwrap();
+        self.quick.clear();
+        self.save();
+    }
+
+    /// Works out driving time for one event and stores it, so the reminder can allow for it.
+    fn travel_for(&mut self, i: usize) {
+        if self.settings.maps_key.trim().is_empty() || self.settings.home.trim().is_empty() {
+            self.message = "Add a Maps key and home address in Maps settings.".into();
+            return;
+        }
+        let location = self.events[i].location.clone();
+        match travel_minutes(&self.settings.maps_key, self.settings.home.trim(), &location) {
+            Ok(m) => {
+                self.events[i].travel_min = m;
+                self.save();
+                let lb = leave_by(&self.events[i]).unwrap_or_default();
+                self.message = format!("{m} min drive. Leave by {lb}.");
+            }
+            Err(e) => self.message = e,
+        }
     }
 
     /// Moves the view forward or back by one unit of the current view.
@@ -970,6 +1026,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.set_theme(if self.dark { egui::Theme::Dark } else { egui::Theme::Light });
+        let pa = self.settings.punjabi;
         let today = Local::now().date_naive();
         // eframe shows the window after the first frame, so hide a little later.
         if self.frames < 3 {
@@ -996,15 +1053,23 @@ impl eframe::App for App {
                 if ui.button(">").clicked() {
                     self.step(true);
                 }
-                if ui.button("Today").clicked() {
+                if ui.button(tr(pa, "Today", "ਅੱਜ")).clicked() {
                     self.month = today.with_day(1).unwrap();
                     self.selected = today;
                     self.clear_form();
                 }
-                for (v, text) in [(View::Day, "Day"), (View::Week, "Week"), (View::Month, "Month"), (View::Year, "Year")] {
+                for (v, text) in [
+                    (View::Day, tr(pa, "Day", "ਦਿਨ")),
+                    (View::Week, tr(pa, "Week", "ਹਫ਼ਤਾ")),
+                    (View::Month, tr(pa, "Month", "ਮਹੀਨਾ")),
+                    (View::Year, tr(pa, "Year", "ਸਾਲ")),
+                ] {
                     ui.selectable_value(&mut self.view, v, text);
                 }
-                ui.checkbox(&mut self.dark, "Dark mode");
+                ui.checkbox(&mut self.dark, tr(pa, "Dark mode", "ਡਾਰਕ ਮੋਡ"));
+                if ui.checkbox(&mut self.settings.punjabi, tr(pa, "Punjabi", "ਪੰਜਾਬੀ")).changed() {
+                    self.save_settings();
+                }
                 ui.separator();
                 if ui.button("Backup").clicked() {
                     self.export(false);
@@ -1031,7 +1096,17 @@ impl eframe::App for App {
 
         egui::SidePanel::right("events").exact_width(320.0).show(ctx, |ui| {
             egui::ScrollArea::vertical().id_salt("side").show(ui, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search events"));
+            ui.add(egui::TextEdit::singleline(&mut self.search).hint_text(tr(pa, "Search events", "ਇਵੈਂਟ ਖੋਜੋ")));
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.quick).hint_text(tr(
+                    pa,
+                    "e.g. kal shaam 5 vaje Mom nu phone",
+                    "ਜਿਵੇਂ: ਕੱਲ੍ਹ ਸ਼ਾਮ 5 ਵਜੇ Mom ਨੂੰ ਫੋਨ",
+                )));
+                if ui.small_button(tr(pa, "Add", "ਜੋੜੋ")).clicked() {
+                    self.quick_add();
+                }
+            });
             let query = self.search.trim().to_lowercase();
             if !query.is_empty() {
                 let found: Vec<Event> = self
@@ -1057,6 +1132,11 @@ impl eframe::App for App {
                 for (i, e) in list {
                     ui.horizontal_wrapped(|ui| {
                         let mut text = format!("{} {}", local_time(&e), e.title);
+                        if e.travel_min > 0 {
+                            if let Some(lb) = leave_by(&e) {
+                                text.push_str(&format!(" (leave {lb})"));
+                            }
+                        }
                         if !e.timezone.is_empty() {
                             text.push_str(&format!(" [{}]", e.timezone));
                         }
@@ -1072,6 +1152,9 @@ impl eframe::App for App {
                             self.zone = e.timezone.clone();
                             self.location = e.location.clone();
                             self.attendees = e.attendees.clone();
+                        }
+                        if !e.location.is_empty() && ui.small_button(tr(pa, "Travel", "ਸਫ਼ਰ")).clicked() {
+                            self.travel_for(i);
                         }
                         if ui.small_button("Delete").clicked() {
                             self.pending_delete = Some(i);
@@ -1097,8 +1180,8 @@ impl eframe::App for App {
                 ui.radio_value(&mut self.repeat, Repeat::Yearly, "Yearly");
             });
             ui.checkbox(&mut self.remind, "Remind me");
-            ui.horizontal(|ui| {
-                for (minutes, text) in [(0, "At time"), (10, "10 min"), (60, "1 hour"), (1440, "1 day")] {
+            ui.horizontal_wrapped(|ui| {
+                for (minutes, text) in [(0, "At time"), (10, "10 min"), (60, "1 hour"), (1440, "1 day"), (4320, "3 days"), (10080, "1 week")] {
                     ui.radio_value(&mut self.before, minutes, text);
                 }
             });
@@ -1107,7 +1190,11 @@ impl eframe::App for App {
                     ui.radio_value(&mut self.category, c, egui::RichText::new(c.name()).color(c.color()));
                 }
             });
-            let label = if self.editing.is_some() { "Update event" } else { "Add event" };
+            let label = if self.editing.is_some() {
+                tr(pa, "Update event", "ਬਦਲਾਅ ਸੇਵ ਕਰੋ")
+            } else {
+                tr(pa, "Add event", "ਇਵੈਂਟ ਜੋੜੋ")
+            };
             if ui.button(label).clicked() {
                 self.submit();
             }
@@ -1133,6 +1220,99 @@ impl eframe::App for App {
             View::Year => self.year_grid(ui),
         });
     }
+}
+
+/// Picks the Punjabi or English text for a label.
+fn tr(pa: bool, en: &'static str, punjabi: &'static str) -> &'static str {
+    if pa { punjabi } else { en }
+}
+
+/// Parses "5", "5:30", "5pm" or "9am" into hour, minute and an optional am/pm flag.
+fn parse_clock(tok: &str) -> Option<(u32, u32, Option<bool>)> {
+    let (body, marker) = if let Some(b) = tok.strip_suffix("pm") {
+        (b, Some(true))
+    } else if let Some(b) = tok.strip_suffix("am") {
+        (b, Some(false))
+    } else {
+        (tok, None)
+    };
+    let (h, m) = match body.split_once(':') {
+        Some((h, m)) => (h, m),
+        None => (body, "0"),
+    };
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some((h, m, marker))
+}
+
+/// Reads a short sentence such as "kal shaam 5 vaje Mom nu phone" into a date, time and title.
+fn parse_quick(input: &str, today: NaiveDate) -> Option<(NaiveDate, String, String)> {
+    let mut date = today;
+    let mut hour_min: Option<(u32, u32)> = None;
+    let mut pm: Option<bool> = None;
+    let mut title: Vec<&str> = Vec::new();
+    for tok in input.split_whitespace() {
+        let low = tok.to_lowercase();
+        let low = low.as_str();
+        if ["kal", "tomorrow", "ਕੱਲ੍ਹ", "ਕੱਲ"].contains(&low) {
+            date = today + Duration::days(1);
+            continue;
+        }
+        if ["parson", "ਪਰਸੋਂ"].contains(&low) {
+            date = today + Duration::days(2);
+            continue;
+        }
+        if ["aaj", "today", "ਅੱਜ"].contains(&low) {
+            continue;
+        }
+        if ["shaam", "sham", "raat", "ਸ਼ਾਮ", "ਰਾਤ"].contains(&low) {
+            pm = Some(true);
+            continue;
+        }
+        if ["subah", "savere", "sawere", "ਸਵੇਰੇ", "ਸਵੇਰ"].contains(&low) {
+            pm = Some(false);
+            continue;
+        }
+        if ["vaje", "baje", "ਵਜੇ", "ਵਜ"].contains(&low) {
+            continue;
+        }
+        if hour_min.is_none() {
+            if let Some((h, m, marker)) = parse_clock(low) {
+                hour_min = Some((h, m));
+                if marker.is_some() {
+                    pm = marker;
+                }
+                continue;
+            }
+        }
+        title.push(tok);
+    }
+    let title = title.join(" ");
+    if title.is_empty() {
+        return None;
+    }
+    let time = match hour_min {
+        Some((h, m)) => {
+            // Without am/pm, small hours in the day are read as evening (5 means 17:00).
+            let h = match pm {
+                Some(true) if h < 12 => h + 12,
+                Some(false) if h == 12 => 0,
+                None if (1..=6).contains(&h) => h + 12,
+                _ => h,
+            };
+            format!("{h:02}:{m:02}")
+        }
+        None => String::new(),
+    };
+    Some((date, time, title))
+}
+
+/// The time to leave so the travel time is covered.
+fn leave_by(e: &Event) -> Option<String> {
+    let start = NaiveTime::parse_from_str(&local_time(e), "%H:%M").ok()?;
+    Some((start - Duration::minutes(e.travel_min.into())).format("%H:%M").to_string())
 }
 
 fn main() -> eframe::Result {
@@ -1242,6 +1422,7 @@ mod tests {
             timezone: "Asia/Kolkata".into(),
             location: "Office".into(),
             attendees: "a@example.com, b@example.com".into(),
+            travel_min: 0,
         };
         let text = to_ics(&[e]);
         assert!(text.contains("DTSTART;TZID=Asia/Kolkata:20260301T090000"));
@@ -1251,6 +1432,26 @@ mod tests {
         assert_eq!(back[0].time, "09:00");
         assert_eq!(back[0].attendees, "a@example.com,b@example.com");
         assert_eq!(back[0].location, "Office");
+    }
+
+    #[test]
+    fn quick_add_reads_day_time_and_title() {
+        let today = day(2026, 12, 29);
+        let (d, t, title) = parse_quick("kal shaam 5 vaje Mom nu phone", today).unwrap();
+        assert_eq!(d, day(2026, 12, 30));
+        assert_eq!(t, "17:00");
+        assert_eq!(title, "Mom nu phone");
+        let (d, t, title) = parse_quick("tomorrow 9am call bank", today).unwrap();
+        assert_eq!((d, t.as_str(), title.as_str()), (day(2026, 12, 30), "09:00", "call bank"));
+        assert!(parse_quick("kal", today).is_none());
+    }
+
+    #[test]
+    fn leave_early_for_travel() {
+        let mut e: Event = serde_json::from_str(r#"{"date":"2026-03-01","time":"09:00","title":"x"}"#).unwrap();
+        assert_eq!(leave_by(&e).as_deref(), Some("09:00"));
+        e.travel_min = 25;
+        assert_eq!(leave_by(&e).as_deref(), Some("08:35"));
     }
 
     #[test]
